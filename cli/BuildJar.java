@@ -1,4 +1,11 @@
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.commons.ClassRemapper;
+import org.objectweb.asm.commons.Remapper;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InnerClassNode;
 
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
@@ -9,10 +16,13 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -108,6 +118,15 @@ public final class BuildJar {
             System.err.println("[build] --keep-bodies: real method bodies kept; Gradle lint/unit tests will FAIL on this jar");
         }
 
+        // Declare every nested class a class references in its own InnerClasses attribute (JVMS 4.7.6).
+        // d8/dex2jar only emit entries for a class's OWN nested classes, so e.g. View's reference to
+        // Drawable$Callback is a bare "$" name. javac/kotlinc resolve by file path and don't care,
+        // but IntelliJ's class reader needs the entry to know "$" is a nesting separator — without
+        // it it looks for a top-level class literally named "Drawable$Callback" and reports
+        // MISSING_DEPENDENCY_SUPERCLASS on every framework class (issue #100).
+        int fixed = fixInnerClassReferences(entries);
+        System.err.println("[build] declared nested-class references in " + fixed + " class(es)");
+
         int classes = 0;
         try (ZipOutputStream zos = new ZipOutputStream(
                 new BufferedOutputStream(Files.newOutputStream(Paths.get(out))))) {
@@ -121,6 +140,117 @@ public final class BuildJar {
             }
         }
         System.err.println("[build] wrote " + out + " (" + entries.size() + " entries, " + classes + " classes)");
+    }
+
+    /**
+     * Makes every class's InnerClasses attribute list each nested class it references (supertypes,
+     * descriptors, signatures, annotations, code), as javac does, using the nested class's own
+     * InnerClasses entry as the source of truth for its outer class / simple name / flags. Also drops
+     * entries that point at classes absent from the jar (left behind by pruning). Returns the number
+     * of classes rewritten.
+     */
+    static int fixInnerClassReferences(Map<String, byte[]> entries) throws IOException {
+        Set<String> present = new HashSet<>();
+        for (String k : entries.keySet()) if (k.endsWith(".class")) present.add(k.substring(0, k.length() - 6));
+
+        // Pass 1: each nested class's authoritative declaration (the entry describing itself).
+        Map<String, InnerClassNode> decl = new HashMap<>();
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            ClassNode cn = new ClassNode();
+            new ClassReader(e.getValue()).accept(cn, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            for (InnerClassNode ic : cn.innerClasses) {
+                if (ic.name.equals(cn.name) && ic.outerName != null && ic.innerName != null) decl.put(cn.name, ic);
+            }
+        }
+
+        // Pass 2: add what's referenced but undeclared; drop what's declared but gone.
+        int rewritten = 0;
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            byte[] bytes = e.getValue();
+            final Set<String> refs = new TreeSet<>();
+            new ClassReader(bytes).accept(new ClassRemapper(new ClassWriter(0), new Remapper() {
+                @Override public String map(String internalName) {
+                    if (internalName != null && internalName.indexOf('$') > 0 && decl.containsKey(internalName)) refs.add(internalName);
+                    return internalName;
+                }
+            }), 0);
+
+            ClassNode cn = new ClassNode();
+            new ClassReader(bytes).accept(cn, 0);
+            boolean changed = false;
+            for (Iterator<InnerClassNode> it = cn.innerClasses.iterator(); it.hasNext(); ) {
+                InnerClassNode ic = it.next();
+                if (!present.contains(ic.name) || (ic.outerName != null && !present.contains(ic.outerName))) {
+                    it.remove(); changed = true;
+                }
+            }
+            Set<String> have = new HashSet<>();
+            for (InnerClassNode ic : cn.innerClasses) have.add(ic.name);
+            for (String r : refs) changed |= declareNested(cn, r, decl, have, present);
+            if (changed) {
+                ClassWriter cw = new ClassWriter(0);
+                cn.accept(cw);
+                e.setValue(cw.toByteArray());
+                rewritten++;
+            }
+        }
+        return rewritten;
+    }
+
+    /**
+     * Gate for {@link #fixInnerClassReferences}: lists classes that still reference a nested class
+     * (supertype, descriptor, signature, annotation, code) their InnerClasses attribute doesn't declare,
+     * or declare nested classes that are absent from the jar. Empty means the jar is IDE-safe.
+     * Each result is {@code "<class> -> <nested class>"}.
+     */
+    static List<String> undeclaredNestedRefs(Map<String, byte[]> entries) throws IOException {
+        Set<String> present = new HashSet<>();
+        for (String k : entries.keySet()) if (k.endsWith(".class")) present.add(k.substring(0, k.length() - 6));
+        Map<String, InnerClassNode> decl = new HashMap<>();
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            ClassNode cn = new ClassNode();
+            new ClassReader(e.getValue()).accept(cn, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            for (InnerClassNode ic : cn.innerClasses) {
+                if (ic.name.equals(cn.name) && ic.outerName != null && ic.innerName != null) decl.put(cn.name, ic);
+            }
+        }
+        List<String> problems = new ArrayList<>();
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            final Set<String> refs = new TreeSet<>();
+            new ClassReader(e.getValue()).accept(new ClassRemapper(new ClassWriter(0), new Remapper() {
+                @Override public String map(String internalName) {
+                    if (internalName != null && internalName.indexOf('$') > 0 && decl.containsKey(internalName)) refs.add(internalName);
+                    return internalName;
+                }
+            }), 0);
+            ClassNode cn = new ClassNode();
+            new ClassReader(e.getValue()).accept(cn, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            Set<String> have = new HashSet<>();
+            for (InnerClassNode ic : cn.innerClasses) {
+                have.add(ic.name);
+                if (!present.contains(ic.name)) problems.add(cn.name + " declares missing " + ic.name);
+            }
+            for (String r : refs) if (!have.contains(r) && present.contains(r)) problems.add(cn.name + " -> " + r);
+        }
+        return problems;
+    }
+
+    /** Adds {@code name}'s InnerClasses entry (outer chain first, like javac). */
+    private static boolean declareNested(ClassNode cn, String name, Map<String, InnerClassNode> decl,
+                                         Set<String> have, Set<String> present) {
+        if (have.contains(name) || !present.contains(name)) return false;
+        InnerClassNode d = decl.get(name);
+        if (d == null) return false;
+        boolean changed = false;
+        if (d.outerName != null && decl.containsKey(d.outerName)) changed |= declareNested(cn, d.outerName, decl, have, present);
+        if (d.outerName != null && !present.contains(d.outerName)) return changed;
+        cn.innerClasses.add(new InnerClassNode(d.name, d.outerName, d.innerName, d.access));
+        have.add(name);
+        return true;
     }
 
     /** Copies entries from {@code jar} into {@code map} (last writer wins), skipping META-INF and,

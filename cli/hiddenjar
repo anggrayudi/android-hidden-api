@@ -40,6 +40,7 @@ OPT_KEEP_DANGLING="false"
 
 ADB=""
 D2J=""
+D8=""
 WORK_DIR=""
 WORK_DIR_IS_TEMP="false"
 
@@ -162,6 +163,51 @@ ensure_dex_tools() {
 }
 
 # ----------------------------------------------------------------------------
+# DEX 041 containers (Android 16+/API 37.2+)
+# ----------------------------------------------------------------------------
+# Newer framework jars pack several sub-DEXes into one classes.dex "container" (magic dex\n041,
+# header file_size < entry size). dex2jar only reads the first sub-DEX, silently losing ~80% of
+# the framework classes — the missing hidden APIs / "Cannot access ... supertype" failure from
+# issue #100 on API 37.2. d8 understands the container, so use it to re-emit normal classes*.dex.
+resolve_d8() {
+  [ -n "$D8" ] && return 0
+  local sdk
+  sdk="$(resolve_sdk_dir)"
+  D8="$(find "${sdk}/build-tools" -maxdepth 2 -name d8 -type f 2>/dev/null | sort -V 2>/dev/null | tail -1 || true)"
+  [ -n "$D8" ] || D8="$(find "${sdk}/build-tools" -maxdepth 2 -name d8 -type f 2>/dev/null | sort | tail -1 || true)"
+  [ -n "$D8" ] || return 1
+  chmod +x "$D8" 2>/dev/null || true
+  return 0
+}
+
+# True when <jar>'s classes.dex is a multi-sub-DEX container rather than a single DEX.
+is_dex_container() {
+  local jar="$1" magic dex_size file_size
+  magic="$(unzip -p "$jar" classes.dex 2>/dev/null | head -c 8 | od -An -tx1 | tr -d ' \n')"
+  [ "$magic" = "6465780a30343100" ] || return 1
+  dex_size="$(unzip -p "$jar" classes.dex 2>/dev/null | wc -c | tr -d ' ')"
+  file_size="$(unzip -p "$jar" classes.dex 2>/dev/null | od -An -tu4 -j32 -N4 | tr -d ' ')"
+  [ -n "$dex_size" ] && [ -n "$file_size" ] && [ "$file_size" -lt "$dex_size" ]
+}
+
+# Re-emits a container as a normal multi-dex jar via d8. Echoes the normalized jar path.
+normalize_dex_container() {
+  local jar="$1" api_major="$2" tag="$3"
+  local d8dir="${WORK_DIR}/d8/${tag%.jar}" outjar="${WORK_DIR}/d8/${tag%.jar}.jar" d found=0
+  rm -rf "$d8dir"; mkdir -p "$d8dir"
+  if ! "$D8" --min-api "$api_major" --output "$d8dir" "$jar" >"${WORK_DIR}/d8.err" 2>&1; then
+    cat "${WORK_DIR}/d8.err" >&2 || true
+    return 1
+  fi
+  for d in "$d8dir"/*.dex; do
+    if [ -f "$d" ]; then found=1; fi
+  done
+  [ "$found" = "1" ] || return 1
+  ( cd "$d8dir" && jar cf "$outjar" *.dex ) >/dev/null 2>&1 || return 1
+  echo "$outjar"
+}
+
+# ----------------------------------------------------------------------------
 # Device selection
 # ----------------------------------------------------------------------------
 list_devices() { "$ADB" devices | awk 'NR>1 && $2=="device" {print $1}'; }
@@ -260,7 +306,19 @@ cmd_build() {
     ls "${sdk}/platforms" >&2 2>/dev/null || true
     die "install it via sdkmanager \"platforms;android-${api}\" or pass --sdk-dir"
   fi
-  base_jar="${platform_dir}/android.jar"
+  # Base jar: prefer the pristine pre-install backup. A previous `--install` replaced
+  # <platform>/android.jar with a custom build, so using it as the base would overlay onto (and
+  # inherit) that custom jar — including the JDK-shadowing runtime from an older hiddenjar, which
+  # verify(2/4) then correctly rejects (issue #100). `install_jar` creates android.jar.orig on the
+  # first install, so this keeps every rebuild anchored to the stock SDK jar.
+  local installed_jar="${platform_dir}/android.jar"
+  local pristine_jar="${platform_dir}/android.jar.orig"
+  if [ -f "$pristine_jar" ]; then
+    base_jar="$pristine_jar"
+    info "Using pristine SDK backup as base (android.jar may be a previously installed build): $base_jar"
+  else
+    base_jar="$installed_jar"
+  fi
   log "SDK base android.jar: $base_jar"
 
   # Work dir
@@ -298,6 +356,16 @@ cmd_build() {
     dexcount="$(unzip -l "$local_jar" 2>/dev/null | grep -cE 'classes[0-9]*\.dex' || true)"
     if [ "$size" -lt "$MIN_JAR_BYTES" ] || [ "$dexcount" = "0" ]; then
       info "[$idx/$total_jars] skip (stripped/no DEX, ${size}B): $dev_path"; skipped=$((skipped+1)); continue
+    fi
+    # DEX 041 container (API 37.2+): dex2jar only sees the first sub-DEX. Normalize with d8 so
+    # every framework class reaches the overlay (issue #100).
+    if is_dex_container "$local_jar"; then
+      resolve_d8 || die "DEX container in $dev_path needs d8; install Android SDK build-tools (sdkmanager \"build-tools;37.0.0\")"
+      local normalized_jar
+      normalized_jar="$(normalize_dex_container "$local_jar" "${api%%.*}" "$local_name")" \
+        || die "d8 failed to normalize DEX container: $dev_path"
+      info "[$idx/$total_jars] normalized DEX 041 container with d8: $dev_path"
+      local_jar="$normalized_jar"
     fi
     out_jar="${classes}/${local_name%.jar}-classes.jar"
     if "$D2J" --force -o "$out_jar" "$local_jar" >/dev/null 2>&1 && [ -f "$out_jar" ]; then
@@ -402,6 +470,7 @@ JAVA
     | sort -u | tr '\n' ' ')"
   if [ -n "$polluted" ]; then
     warn "verify(2/4) conflict guard FAILED — jar ships JDK/dependency-shadowing namespaces: ${polluted}"
+    warn "  if the base SDK jar was already a custom build, restore it first: hiddenjar restore --api N"
     ok=1
   else
     info "verify(2/4) conflict guard OK — no JDK/dependency-shadowing namespaces"

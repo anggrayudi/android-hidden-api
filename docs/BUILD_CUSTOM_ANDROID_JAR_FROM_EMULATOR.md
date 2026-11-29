@@ -67,6 +67,7 @@ DEX depends on the build.
 |---|---|---:|---|
 | Emulator, `google_apis`, arm64 | 24 | **318 bytes** | empty — only `META-INF/MANIFEST.MF` |
 | Emulator, `google_apis`, arm64 | 37 | **≈48 MB** | 5 full DEX files (`classes.dex`..`classes5.dex`) |
+| Emulator, `google_apis`, arm64 | 37.2 | **44.5 MB** | one `classes.dex` DEX-041 *container* (6 sub-DEXes, 38,778 classes) |
 | Physical phone (Samsung A52) | 34 | **≈51 MB** | full |
 
 The takeaway that trips people up: **"the emulator's `framework.jar` is tiny" is only true for older
@@ -93,6 +94,8 @@ boot image; see *Limitations*).
 - A JDK providing `javac` and `jar` (JDK 17 works)
 - `unzip` / `zip`
 - [`dex-tools`](https://github.com/ThexXTURBOXx/dex2jar) (provides `d2j-dex2jar.sh`)
+- Android SDK **build-tools** (provides `d8`; required only when a jar uses the DEX 041 container
+  format, i.e. API 37.2+)
 - A running emulator at **API ≥ 34** (or a device)
 
 ### Step 1 — Pull the framework jars from the emulator
@@ -119,6 +122,25 @@ d2j-dex2jar.sh --force -o framework-classes.jar framework.jar
 ```
 
 Measured result on API 37: **36,590 classes**, of which **6,295** are under `com/android/internal/`.
+
+#### API 37.2+: DEX 041 "container" jars
+
+On the API 37.2 image, `framework.jar`'s single `classes.dex` is a **container**: one entry that
+concatenates six sub-DEX files behind a `dex\n041` header whose `file_size` is *smaller* than the
+entry (6.1 MB header `file_size` vs a 44.5 MB entry). `d2j-dex2jar` reads only the first sub-DEX, so
+it emits **7,327 of the 38,778** framework classes. The classes you need (`android.os.Parcel`,
+`android.animation.ArgbEvaluator`, `android.os.IpcDataCache`, …) look "missing", and the merge then
+aborts with a supertype error.
+
+`d8` understands the container, so the CLI re-emits it as normal multi-dex before conversion:
+
+```bash
+d8 --min-api 37 --output d8out framework.jar   # d8out/classes.dex .. classes6.dex — 38,778 classes
+```
+
+Doing this by hand? Convert the `d8out` directory (zipped as `classes*.dex`) instead of the original
+`framework.jar`. `hiddenjar` does this automatically and only needs `d8` (SDK build-tools) for jars
+in this format; ordinary multi-dex jars are passed to `dex2jar` unchanged.
 
 ### Step 3 — Merge into the SDK `android.jar`
 
@@ -188,6 +210,10 @@ cp /path/to/android-custom-37.jar android.jar
 
 Then set `compileSdk`/`targetSdk` to that level and rebuild. To roll back, restore `android.jar.orig`.
 
+When you use `hiddenjar build --install`, the CLI writes `android.jar.orig` on the first install and
+uses that pristine file as the base for every later build — so re-running `build` never overlays onto
+(and inherits) the previously installed custom jar.
+
 ---
 
 ## Limitations & honest caveats
@@ -208,6 +234,16 @@ Then set `compileSdk`/`targetSdk` to that level and rebuild. To roll back, resto
   `dalvik.*` (never the JDK-shadowing ART runtime), then drops any class left with an unresolved
   supertype so the jar is self-consistent like the stock `android.jar`. Pass `--keep-dangling` to skip
   the prune step.
+- **IDE-safe nested-class metadata.** `d8`/`dex2jar` only record a class's *own* nested classes in its
+  `InnerClasses` attribute, but the JVM spec (4.7.6) — and `javac` — require every nested class a
+  class *references* to be listed too. `javac`/`kotlinc` (Gradle) resolve nested classes by file path
+  and don't notice; IntelliJ uses the attribute to know that `$` in `Drawable$Callback` is a nesting
+  separator, and otherwise reports `[MISSING_DEPENDENCY_SUPERCLASS] Cannot access
+  'android.graphics.drawable.Drawable$Callback' …` on every class that extends a framework `View`
+  (issue #100, seen on API 37.2). The CLI therefore declares every referenced nested class in each
+  class's `InnerClasses` and drops entries for classes pruned from the jar, and `verify(4/4)` fails the
+  build if any reference is left undeclared. If you assemble a jar by hand, run
+  `java … ClosureVerify <jar>` (see `cli/ClosureVerify.java`) to check it.
 - **Stripped-jar images.** If you're stuck on an older image where the jars are shells, the classes
   live in the boot image (`boot-framework.vdex`/`.oat`). Extracting them (e.g. `vdexExtractor` →
   `baksmali`) is possible but fiddly and is **not** the recommended path — use an API ≥ 34 image.

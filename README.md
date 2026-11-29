@@ -78,6 +78,9 @@ Common flags (both scripts): `--serial <id>`, `--avd <name>`, `--api <n>`, `--sd
 `--output <file>`, `--install`, `--only-framework`, `--keep-bodies`, `--keep-dangling`, `--dex-tools <dir>`.
 Run the script with `help` for the full list.
 
+After an `--install`, later builds automatically use the pristine `android.jar.orig` as the base, so
+re-running `build` never overlays onto (and inherits) the previously installed custom jar.
+
 ### Option B — the Gradle wrapper (macOS/Linux/Windows)
 
 ```bash
