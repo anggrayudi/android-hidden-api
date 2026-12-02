@@ -38,7 +38,7 @@ $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $OptSerial = $null; $OptAvd = $null; $OptApi = $null; $OptSdkDir = $null
 $OptOnlyFramework = $false; $OptOutput = $null; $OptInstall = $false
 $OptDexTools = $null; $OptWorkDir = $null; $OptKeep = $false; $OptKeepBodies = $false; $OptKeepDangling = $false
-$D2J = $null; $Adb = $null
+$D2J = $null; $Adb = $null; $D8 = $null
 
 # ----------------------------------------------------------------------------
 # Logging
@@ -79,6 +79,86 @@ function Resolve-Tool {
     if (-not $c) { $c = Get-Command $base -ErrorAction SilentlyContinue }
     if ($c) { return $c.Source }
     return $null
+}
+
+# ----------------------------------------------------------------------------
+# DEX 041 containers (Android 16+/API 37.2+)
+# ----------------------------------------------------------------------------
+# Newer framework jars pack several sub-DEXes into one classes.dex "container" (magic dex\n041,
+# header file_size < entry size). dex2jar only reads the first sub-DEX, silently losing ~80% of
+# the framework classes — the missing hidden APIs / "cannot access ... supertype" failure from
+# issue #100 on API 37.2. d8 understands the container, so use it to re-emit normal classes*.dex.
+function Resolve-D8 {
+    if ($script:D8) { return $script:D8 }
+    $sdk = Resolve-SdkDir
+    $bt  = Join-Path $sdk 'build-tools'
+    if (-not (Test-Path $bt)) { return $null }
+    $names = if ($OnWindows) { @('d8.bat', 'd8') } else { @('d8') }
+    $dirs = @(Get-ChildItem -Path $bt -Directory -ErrorAction SilentlyContinue)
+    $dirs = @($dirs | Sort-Object -Property @{ Expression = {
+        $v = $null
+        if ([version]::TryParse($_.Name, [ref]$v)) { $v } else { [version]'0.0.0' }
+    } } -Descending)
+    foreach ($d in $dirs) {
+        foreach ($n in $names) {
+            $p = Join-Path $d.FullName $n
+            if (Test-Path $p) { $script:D8 = $p; return $p }
+        }
+    }
+    return $null
+}
+
+# True when <jar>'s classes.dex is a multi-sub-DEX container rather than a single DEX.
+function Test-DexContainer {
+    param($JarPath)
+    $entryLen = 0; $hdr = $null; $read = 0
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        $zip = [IO.Compression.ZipFile]::OpenRead($JarPath)
+        try {
+            $e = @($zip.Entries | Where-Object { $_.FullName -eq 'classes.dex' }) | Select-Object -First 1
+            if (-not $e) { return $false }
+            $entryLen = $e.Length
+            $s = $e.Open()
+            try {
+                $hdr = New-Object byte[] 36
+                while ($read -lt 36) {
+                    $n = $s.Read($hdr, $read, 36 - $read)
+                    if ($n -le 0) { break }
+                    $read += $n
+                }
+            } finally { $s.Dispose() }
+        } finally { $zip.Dispose() }
+    } catch { return $false }
+    if ($read -lt 36) { return $false }
+    # magic 'dex\n041\0'
+    $magic = @(0x64, 0x65, 0x78, 0x0a, 0x30, 0x34, 0x31, 0x00)
+    for ($i = 0; $i -lt $magic.Count; $i++) { if ($hdr[$i] -ne $magic[$i]) { return $false } }
+    $fileSize = [BitConverter]::ToUInt32($hdr, 0x20)
+    return ($fileSize -lt $entryLen)
+}
+
+# Re-emits a container as a normal multi-dex jar via d8. Returns the normalized jar path or $null.
+function Convert-DexContainer {
+    param($JarPath, $ApiMajor, $Tag, $Work, $JarTool)
+    $d8 = Resolve-D8
+    if (-not $d8) { return $null }
+    $safeTag = $Tag -replace '\.jar$', ''
+    $d8Root  = Join-Path $Work 'd8'
+    $d8dir   = Join-Path $d8Root $safeTag
+    $outJar  = Join-Path $d8Root ($safeTag + '.jar')
+    if (Test-Path $d8dir) { Remove-Item -Recurse -Force $d8dir }
+    New-Item -ItemType Directory -Path $d8dir -Force | Out-Null
+    & $d8 --min-api $ApiMajor --output $d8dir $JarPath 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $dexes = @(Get-ChildItem -Path $d8dir -Filter '*.dex' -ErrorAction SilentlyContinue)
+    if ($dexes.Count -eq 0) { return $null }
+    if (Test-Path $outJar) { Remove-Item -Force $outJar }
+    Push-Location $d8dir
+    try { & $JarTool cf $outJar @($dexes | ForEach-Object { $_.Name }) 2>$null | Out-Null }
+    finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outJar)) { return $null }
+    return $outJar
 }
 
 function Resolve-PlatformDir {
@@ -202,7 +282,17 @@ function Invoke-Build {
         Get-ChildItem -Path (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
         Die "install it via sdkmanager `"platforms;android-$api`" or pass --sdk-dir"
     }
-    $baseJar = Join-Path $platformDir 'android.jar'
+    # Prefer the pristine pre-install backup: a previous --install replaced android.jar with a
+    # custom build, so using it as the base would inherit that jar's JDK-shadowing runtime and
+    # fail verify(2/4) (issue #100). Install-Jar creates android.jar.orig on the first install.
+    $installedJar = Join-Path $platformDir 'android.jar'
+    $pristineJar  = Join-Path $platformDir 'android.jar.orig'
+    if (Test-Path $pristineJar) {
+        $baseJar = $pristineJar
+        Write-Note "Using pristine SDK backup as base (android.jar may be a previously installed build): $baseJar"
+    } else {
+        $baseJar = $installedJar
+    }
     Write-Log "SDK base android.jar: $baseJar"
 
     # Work dir
@@ -235,6 +325,15 @@ function Invoke-Build {
         $size = (Get-Item $localJar).Length
         $dexCount = @(& $jarTool tf $localJar 2>$null | Select-String -Pattern 'classes\d*\.dex$').Count
         if ($size -lt $MinJarBytes -or $dexCount -eq 0) { Write-Note "[$idx/$total] skip (stripped/no DEX, ${size}B): $devPath"; $skipped++; continue }
+        # DEX 041 container (API 37.2+): dex2jar only sees the first sub-DEX. Normalize with d8 so
+        # every framework class reaches the overlay (issue #100).
+        if (Test-DexContainer $localJar) {
+            if (-not (Resolve-D8)) { Die "DEX container in $devPath needs d8; install Android SDK build-tools (sdkmanager `"build-tools;37.0.0`")" }
+            $normalized = Convert-DexContainer -JarPath $localJar -ApiMajor ([int]("$api" -replace '\..*$', '')) -Tag $localName -Work $work -JarTool $jarTool
+            if (-not $normalized) { Die "d8 failed to normalize DEX container: $devPath" }
+            Write-Note "[$idx/$total] normalized DEX 041 container with d8: $devPath"
+            $localJar = $normalized
+        }
         $outJar = Join-Path $classes (($localName -replace '\.jar$', '') + '-classes.jar')
         & $script:D2J --force -o $outJar $localJar 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0 -and (Test-Path $outJar)) { Write-Note "[$idx/$total] converted ($dexCount dex): $devPath"; $converted++ }
@@ -367,6 +466,7 @@ public abstract class HiddenApiProbe extends ViewGroup {   // walks View -> Draw
         ForEach-Object { ($_ -split '/')[0..1] -join '/' } | Sort-Object -Unique)
     if ($polluted.Count -gt 0) {
         Write-Warn ("verify(2/4) conflict guard FAILED — jar ships JDK/dependency-shadowing namespaces: " + ($polluted -join ' '))
+        Write-Warn "  if the base SDK jar was already a custom build, restore it first: hiddenjar.ps1 restore --api N"
         $ok = $false
     } else {
         Write-Note "verify(2/4) conflict guard OK — no JDK/dependency-shadowing namespaces"

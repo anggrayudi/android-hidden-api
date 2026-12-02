@@ -45,7 +45,35 @@ public final class ClosureVerify {
         Path root = Paths.get(args[0]);
         if (Files.isDirectory(root)) loadDir(root, all);
         else loadJar(root, all);
-        System.exit(verify(all) > 0 ? 1 : 0);
+        int rc = verify(all) > 0 ? 1 : 0;
+        if (!Files.isDirectory(root) && checkNestedDeclarations(root) > 0) rc = 1;
+        System.exit(rc);
+    }
+
+    /**
+     * IDE-safety check: every nested class a class references must be declared in its InnerClasses
+     * attribute (JVMS 4.7.6). javac/kotlinc don't need it, but IntelliJ does — without it a supertype
+     * like Drawable$Callback is looked up as a top-level class and reported as
+     * MISSING_DEPENDENCY_SUPERCLASS (issue #100). See BuildJar.fixInnerClassReferences.
+     */
+    private static int checkNestedDeclarations(Path jar) throws IOException {
+        Map<String, byte[]> bytes = new HashMap<>();
+        try (ZipFile z = new ZipFile(jar.toFile())) {
+            Enumeration<? extends ZipEntry> e = z.entries();
+            while (e.hasMoreElements()) {
+                ZipEntry en = e.nextElement();
+                if (!en.getName().endsWith(".class")) continue;
+                try (InputStream in = z.getInputStream(en)) { bytes.put(en.getName(), in.readAllBytes()); }
+            }
+        }
+        List<String> bad = BuildJar.undeclaredNestedRefs(bytes);
+        if (bad.isEmpty()) {
+            System.err.println("[closure] OK — every referenced nested class is declared in InnerClasses (IDE-safe)");
+        } else {
+            System.err.println("[closure] FAIL — " + bad.size() + " undeclared nested-class reference(s); IntelliJ would report MISSING_DEPENDENCY_SUPERCLASS:");
+            for (int i = 0; i < Math.min(15, bad.size()); i++) System.err.println("[closure]   " + bad.get(i));
+        }
+        return bad.size();
     }
 
     // ------------------------------------------------------------------ loading
